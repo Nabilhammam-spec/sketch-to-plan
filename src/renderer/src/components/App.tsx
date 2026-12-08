@@ -12,6 +12,8 @@ import { ReadCheck } from './ReadCheck';
 import { SheetsView } from './SheetsView';
 import { ThreeView } from './ThreeView';
 import { SettingsDialog } from './SettingsDialog';
+import { ErrorBoundary } from './ErrorBoundary';
+import { reportUnexpected } from '../errors';
 
 const TOOLS: { t: Tool; key: string; label: string; plan?: boolean }[] = [
   { t: 'select', key: 'V', label: 'Select' },
@@ -29,6 +31,15 @@ const inField = () => {
 };
 
 function runCommand(cmd: string) {
+  try {
+    const r = runCommandInner(cmd);
+    if (r instanceof Promise) r.catch((e) => reportUnexpected(cmd, e));
+  } catch (e) {
+    reportUnexpected(cmd, e);
+  }
+}
+
+function runCommandInner(cmd: string): unknown {
   const st = useStore.getState();
   switch (cmd) {
     case 'new':
@@ -116,6 +127,49 @@ export function App() {
     return () => window.removeEventListener('beforeunload', h);
   }, []);
 
+  // autosave a few seconds after each change; offer to recover after a crash or forced close
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | null = null;
+    const unsub = useStore.subscribe((s, prev) => {
+      if (s.project === prev.project || !s.dirty || !s.project.drawings.length) return;
+      if (t) clearTimeout(t);
+      t = setTimeout(() => {
+        api.autosaveWrite(useStore.getState().project).then((r) => {
+          if (!r.ok) api.log('warn', `autosave failed: ${r.error}`);
+        }, () => {});
+      }, 4000);
+    });
+    api.autosaveRead().then(
+      (a) => {
+        if (!a || !a.project?.drawings?.length) return;
+        const when = new Date(a.savedAt).toLocaleString();
+        useStore.getState().set({
+          alert: {
+            title: 'Recover unsaved work?',
+            message: `Sketch to Plan closed before "${a.project.info?.name || 'your project'}" was saved. A copy from ${when} was kept.`,
+            actions: [
+              {
+                label: 'Recover it',
+                primary: true,
+                run: () => {
+                  useStore.getState().setProject(a.project, null);
+                  useStore.getState().set({ dirty: true });
+                  useStore.getState().toast('Recovered. Use Save to keep it as a project file.', 'ok');
+                },
+              },
+              { label: 'Discard', run: () => api.autosaveClear() },
+            ],
+          },
+        });
+      },
+      () => {}
+    );
+    return () => {
+      unsub();
+      if (t) clearTimeout(t);
+    };
+  }, []);
+
   // keyboard
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -148,6 +202,8 @@ export function App() {
   }, []);
 
   const set = useStore.getState().set;
+  const alert = useStore((s) => s.alert);
+  const closeDialog = () => set({ dialog: null });
   const isPlan = !!drawing?.plan;
 
   return (
@@ -238,11 +294,17 @@ export function App() {
                       Read check
                     </button>
                   </div>
-                  <PlanCanvas key={drawing.id} drawing={drawing} />
+                  <ErrorBoundary key={drawing.id} area="the drawing">
+                    <PlanCanvas drawing={drawing} />
+                  </ErrorBoundary>
                 </section>
                 <aside className="right">
-                  <Inspector drawing={drawing} />
-                  <FlagsPanel drawing={drawing} />
+                  <ErrorBoundary area="the properties panel">
+                    <Inspector drawing={drawing} />
+                  </ErrorBoundary>
+                  <ErrorBoundary area="the review list">
+                    <FlagsPanel drawing={drawing} />
+                  </ErrorBoundary>
                 </aside>
               </>
             ) : (
@@ -260,13 +322,62 @@ export function App() {
             )}
           </div>
         )}
-        {view === 'sheets' && <SheetsView />}
-        {view === '3d' && <ThreeView />}
+        {view === 'sheets' && (
+          <ErrorBoundary area="the Sheets view">
+            <SheetsView />
+          </ErrorBoundary>
+        )}
+        {view === '3d' && (
+          <ErrorBoundary area="the 3D view">
+            <ThreeView />
+          </ErrorBoundary>
+        )}
       </main>
 
-      {dialog === 'import' && <ImportDialog />}
-      {dialog === 'readcheck' && <ReadCheck />}
-      {dialog === 'settings' && <SettingsDialog />}
+      {dialog === 'import' && (
+        <ErrorBoundary area="the import window" onClose={closeDialog}>
+          <ImportDialog />
+        </ErrorBoundary>
+      )}
+      {dialog === 'readcheck' && (
+        <ErrorBoundary area="Read check" onClose={closeDialog}>
+          <ReadCheck />
+        </ErrorBoundary>
+      )}
+      {dialog === 'settings' && (
+        <ErrorBoundary area="Settings" onClose={closeDialog}>
+          <SettingsDialog />
+        </ErrorBoundary>
+      )}
+      {alert && (
+        <div className="modal-back" style={{ zIndex: 80 }}>
+          <div className="modal alert" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2>{alert.title}</h2>
+            </div>
+            <p>{alert.message}</p>
+            {alert.detail && <div className="alert-detail">{alert.detail}</div>}
+            <div className="modal-foot">
+              {alert.actions.map((a, i) => (
+                <button
+                  key={i}
+                  className={a.primary ? 'primary' : ''}
+                  autoFocus={a.primary}
+                  onClick={() => {
+                    set({ alert: null });
+                    try {
+                      a.run?.();
+                    } catch (e) {
+                      reportUnexpected(a.label, e);
+                    }
+                  }}>
+                  {a.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       {dialog === 'about' && (
         <div className="modal-back" onClick={() => set({ dialog: null })}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>

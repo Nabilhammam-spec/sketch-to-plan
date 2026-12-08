@@ -4,6 +4,7 @@ import { join, basename, dirname, extname } from 'node:path';
 import { promises as fs, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import JSZip from 'jszip';
+import { photoToDataUrl } from './photos';
 import type { Project } from '../core/types';
 import type { Img, AiOpts, Result } from '../core/api';
 import { AiError, triage, recognizePlan, recognizeDetail, readCrops, testKey } from './ai';
@@ -11,6 +12,26 @@ import { AiError, triage, recognizePlan, recognizeDetail, readCrops, testKey } f
 let win: BrowserWindow | null = null;
 let pendingOpen: string | null = process.argv.find((a) => a.toLowerCase().endsWith('.s2p')) ?? null;
 const userFile = (n: string) => join(app.getPath('userData'), n);
+
+// ------------------------------------------------------------------ logging + crash safety
+// Errors go to <userData>/logs/app.log (Help → Open Log Folder) instead of taking the app down.
+const logDir = () => join(app.getPath('userData'), 'logs');
+async function log(level: 'info' | 'warn' | 'error', msg: string) {
+  try {
+    await fs.mkdir(logDir(), { recursive: true });
+    const f = join(logDir(), 'app.log');
+    const st = await fs.stat(f).catch(() => null);
+    if (st && st.size > 2_000_000) await fs.rename(f, join(logDir(), 'app.old.log')).catch(() => {});
+    await fs.appendFile(f, `${new Date().toISOString()} [${level}] ${msg}\n`);
+  } catch {
+    /* logging must never throw */
+  }
+  if (level === 'error') console.error(msg);
+}
+const errText = (e: unknown) => (e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e));
+process.on('uncaughtException', (e) => log('error', `uncaught: ${errText(e)}`));
+process.on('unhandledRejection', (e) => log('error', `unhandled rejection: ${errText(e)}`));
+
 
 // ------------------------------------------------------------------ api key (Windows DPAPI via safeStorage)
 
@@ -31,7 +52,11 @@ async function apiKey(): Promise<string | null> {
 function wrap<T>(fn: () => Promise<T>): Promise<Result<T>> {
   return fn().then(
     (value) => ({ ok: true as const, value }),
-    (e) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e), kind: e instanceof AiError ? e.kind : 'other' })
+    (e) => {
+      const kind = e instanceof AiError ? e.kind : 'other';
+      if (kind !== 'cancelled') log(kind === 'other' ? 'error' : 'warn', `${kind}: ${errText(e)}`);
+      return { ok: false as const, error: e instanceof Error ? e.message : String(e), kind };
+    }
   );
 }
 
@@ -77,10 +102,30 @@ async function saveProject(project: Project, path: string) {
 }
 
 async function loadProject(path: string): Promise<Project> {
-  const zip = await JSZip.loadAsync(await fs.readFile(path));
-  const json = await zip.file('project.json')?.async('string');
-  if (!json) throw new Error('Not a Sketch to Plan project (project.json missing).');
-  const p = JSON.parse(json) as Project;
+  let buf: Buffer;
+  try {
+    buf = await fs.readFile(path);
+  } catch {
+    throw new Error(`The file "${basename(path)}" could not be found or opened. It may have been moved or deleted.`);
+  }
+  let zip: JSZip, p: Project;
+  try {
+    zip = await JSZip.loadAsync(buf);
+    const json = await zip.file('project.json')?.async('string');
+    if (!json) throw new Error('missing project.json');
+    p = JSON.parse(json) as Project;
+    if (!p || !Array.isArray(p.drawings) || !p.settings || !p.info) throw new Error('missing fields');
+  } catch (e) {
+    log('warn', `open ${path}: ${errText(e)}`);
+    throw new Error(`"${basename(path)}" is not a Sketch to Plan project, or the file is damaged.`);
+  }
+  // fill anything an older or hand-edited file lacks
+  p.wallTypes ??= [];
+  for (const d of p.drawings) {
+    d.readings ??= [];
+    d.dismissedFlags ??= [];
+  }
+  p.info.revisions ??= [];
   const resolve = async (ref: string, mime?: string) => {
     const [name, m] = ref.slice(4).split(';');
     const f = zip.file(name);
@@ -140,8 +185,12 @@ function registerIpc() {
   ipcMain.handle('key:status', async () => ({ stored: existsSync(userFile('api-key.bin')), encryption: safeStorage.isEncryptionAvailable(), env: !!process.env.ANTHROPIC_API_KEY }));
   ipcMain.handle('key:set', (_e, key: string) =>
     wrap(async () => {
-      if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure storage is not available on this computer.');
-      await fs.writeFile(userFile('api-key.bin'), safeStorage.encryptString(key.trim()));
+      const k = String(key ?? '').trim().replace(/^["']|["']$/g, '');
+      if (!k) throw new Error('Paste your API key first.');
+      if (/\s/.test(k)) throw new Error('The key should not contain spaces. Copy it again from the Anthropic Console.');
+      if (!k.startsWith('sk-ant-')) throw new Error('That does not look like an Anthropic API key (it should start with "sk-ant-").');
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure storage is not available on this computer, so the key cannot be saved safely.');
+      await fs.writeFile(userFile('api-key.bin'), safeStorage.encryptString(k));
     })
   );
   ipcMain.handle('key:clear', async () => {
@@ -158,15 +207,52 @@ function registerIpc() {
   });
 
   ipcMain.handle('file:openImages', async () => {
-    const r = await dialog.showOpenDialog(win!, { title: 'Import sketch photos', properties: ['openFile', 'multiSelections'], filters: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'heic', 'webp'] }] });
-    if (r.canceled) return [];
-    const out: { name: string; dataUrl: string }[] = [];
-    for (const f of r.filePaths) {
-      const ext = extname(f).toLowerCase();
-      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.heic' ? 'image/heic' : 'image/jpeg';
-      out.push({ name: basename(f), dataUrl: `data:${mime};base64,${(await fs.readFile(f)).toString('base64')}` });
+    const files: { name: string; dataUrl: string }[] = [];
+    const errors: { name: string; message: string }[] = [];
+    try {
+      const r = await dialog.showOpenDialog(win!, { title: 'Import sketch photos', properties: ['openFile', 'multiSelections'], filters: [{ name: 'Photos', extensions: ['jpg', 'jpeg', 'png', 'heic', 'heif', 'webp'] }] });
+      if (r.canceled) return { files, errors };
+      for (const f of r.filePaths) {
+        try {
+          const buf = await fs.readFile(f);
+          if (buf.length > 60_000_000) throw new Error('The file is larger than 60 MB. Use a smaller photo.');
+          files.push({ name: basename(f), dataUrl: await photoToDataUrl(buf, f, (m) => log('warn', m)) });
+        } catch (e) {
+          log('warn', `import ${f}: ${errText(e)}`);
+          errors.push({ name: basename(f), message: e instanceof Error ? e.message : String(e) });
+        }
+      }
+    } catch (e) {
+      log('error', `openImages: ${errText(e)}`);
+      errors.push({ name: '', message: 'The photos could not be opened.' });
     }
-    return out;
+    return { files, errors };
+  });
+  ipcMain.handle('image:convert', (_e, name: string, bytes: Uint8Array) => wrap(async () => photoToDataUrl(Buffer.from(bytes), name, (m) => log('warn', m))));
+  ipcMain.handle('log:write', (_e, level: 'info' | 'warn' | 'error', msg: string) => log(level, `[window] ${String(msg).slice(0, 8000)}`));
+  ipcMain.handle('logs:open', async () => {
+    await fs.mkdir(logDir(), { recursive: true });
+    await shell.openPath(logDir());
+  });
+  // only Anthropic Console pages can be opened this way (sign-up, keys, billing)
+  ipcMain.handle('shell:external', async (_e, url: string) => {
+    if (/^https:\/\/(console|platform)\.(anthropic\.com|claude\.com)\//.test(url)) await shell.openExternal(url);
+  });
+  // autosave: a crash or power cut loses at most a few seconds of work
+  ipcMain.handle('autosave:write', (_e, project: Project) => wrap(async () => saveProject(project, userFile('autosave.s2p'))));
+  ipcMain.handle('autosave:read', async () => {
+    const f = userFile('autosave.s2p');
+    if (!existsSync(f)) return null;
+    try {
+      const st = await fs.stat(f);
+      return { project: await loadProject(f), savedAt: st.mtime.toISOString() };
+    } catch (e) {
+      log('warn', `autosave unreadable: ${errText(e)}`);
+      return null;
+    }
+  });
+  ipcMain.handle('autosave:clear', async () => {
+    await fs.unlink(userFile('autosave.s2p')).catch(() => {});
   });
   ipcMain.handle('file:open', (_e, path?: string) =>
     wrap(async () => {
@@ -268,7 +354,14 @@ function buildMenu() {
         { role: 'togglefullscreen' },
       ],
     },
-    { label: '&Help', submenu: [{ label: 'About Sketch to Plan', click: () => send('about') }] },
+    {
+      label: '&Help',
+      submenu: [
+        { label: 'Open Log Folder', click: () => shell.openPath(logDir()) },
+        { type: 'separator' },
+        { label: 'About Sketch to Plan', click: () => send('about') },
+      ],
+    },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -293,6 +386,39 @@ function createWindow() {
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  // the window blocks closing while there are unsaved changes; ask instead of silently refusing
+  win.webContents.on('will-prevent-unload', (e) => {
+    const r = dialog.showMessageBoxSync(win!, {
+      type: 'question',
+      title: 'Sketch to Plan',
+      message: 'You have unsaved changes.',
+      detail: 'Close anyway? A recovery copy is kept and will be offered the next time you open Sketch to Plan.',
+      buttons: ['Close anyway', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (r === 0) e.preventDefault();
+  });
+  win.webContents.on('render-process-gone', async (_e, d) => {
+    log('error', `window crashed: ${d.reason} (${d.exitCode})`);
+    if (d.reason === 'clean-exit' || !win || win.isDestroyed()) return;
+    const r = await dialog.showMessageBox(win, {
+      type: 'warning',
+      title: 'Sketch to Plan',
+      message: 'The drawing window stopped unexpectedly.',
+      detail: 'Your work is saved automatically every few seconds. Click Reload to continue — you will be offered your latest work.',
+      buttons: ['Reload', 'Quit'],
+      defaultId: 0,
+    });
+    if (r.response === 0) win.reload();
+    else app.quit();
+  });
+  win.on('unresponsive', async () => {
+    log('warn', 'window unresponsive');
+    if (!win) return;
+    const r = await dialog.showMessageBox(win, { type: 'warning', title: 'Sketch to Plan', message: 'Sketch to Plan is not responding.', detail: 'It may be busy with a large drawing. You can wait, or reload the window (your work is autosaved).', buttons: ['Wait', 'Reload'], defaultId: 0 });
+    if (r.response === 1) win.reload();
+  });
   win.webContents.on('did-finish-load', () => {
     if (pendingOpen) {
       win!.webContents.send('open-file', pendingOpen);
@@ -359,6 +485,7 @@ else {
     else pendingOpen = path;
   });
   app.whenReady().then(() => {
+    log('info', `start v${app.getVersion()} ${process.platform}`);
     app.setAppUserModelId('com.sketchtoplan.app');
     registerIpc();
     buildMenu();

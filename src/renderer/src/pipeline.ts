@@ -6,6 +6,7 @@ import { buildPlanDrawing, buildDetailDrawing, type ReadingIn } from '@core/buil
 import { normalizeDimText } from '@core/units';
 import { floorsOf } from '@core/project';
 import { api } from './api';
+import { AiFailure, BLOCKING } from './errors';
 import { prepareImage, thumbnail, toImg, loadImage, crop, type Quad, type Prepared } from './imageprep';
 
 export type KindChoice = 'auto' | DrawingKind;
@@ -30,7 +31,7 @@ export interface ImportItem {
 }
 
 function unwrap<T>(r: Result<T>): T {
-  if (!r.ok) throw new Error(r.error);
+  if (!r.ok) throw new AiFailure(r.error, r.kind);
   return r.value;
 }
 
@@ -70,7 +71,7 @@ export async function recognizeItem(item: ImportItem, project: Project, progress
     quad = { tl: S(quad.tl), tr: S(quad.tr), br: S(quad.br), bl: S(quad.bl) };
   }
   const prepared = await prepareImage(item.dataUrl, quad, item.rotation ?? 0, 2000, true);
-  if (signal.cancelled) throw new Error('Cancelled');
+  if (signal.cancelled) throw new AiFailure('Cancelled.', 'cancelled');
   const img = toImg(prepared.dataUrl);
   const s = aiOpts(project);
   const runs = project.settings.consistencyRuns;
@@ -86,7 +87,7 @@ export async function recognizeItem(item: ImportItem, project: Project, progress
   } else {
     detail = unwrap(await api.detail(img, item.hint, s));
   }
-  if (signal.cancelled) throw new Error('Cancelled');
+  if (signal.cancelled) throw new AiFailure('Cancelled.', 'cancelled');
 
   // ---- pass B: zoomed handwriting crops
   progress('Checking handwriting up close', 0.65);
@@ -112,6 +113,7 @@ export async function recognizeItem(item: ImportItem, project: Project, progress
     batches.map(async (b) => {
       const crops = await Promise.all(b.map((it) => crop(im, it.box)));
       const r = await api.read(crops.map(toImg), b.map((it) => it.text), s);
+      if (!r.ok && (BLOCKING.has(r.kind) || r.kind === 'cancelled')) throw new AiFailure(r.error, r.kind);
       b.forEach((it, j) => {
         const got = r.ok ? r.value.readings.find((x) => x.index === j) : undefined;
         const first = it.text;

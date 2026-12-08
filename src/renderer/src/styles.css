@@ -925,3 +925,72 @@ table.rev input {
 .toast.ok {
   background: #26543a;
 }
+
+/* ---------- connection / errors */
+.connect {
+  border: 1px solid #f0c36d;
+  background: #fff8e6;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+}
+.connect p {
+  margin: 4px 0 0;
+}
+.key-input {
+  width: 320px;
+}
+.rejected {
+  background: #fff1f0;
+  border: 1px solid #f3c2bd;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rejected button {
+  align-self: flex-start;
+}
+.pad0 {
+  padding: 0 0 8px;
+}
+.dropzone {
+  border: 2px dashed var(--line);
+  border-radius: 10px;
+  padding: 40px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.alert-detail {
+  white-space: pre-wrap;
+  background: #f6f7f9;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  max-height: 240px;
+  overflow: auto;
+}
+.crash {
+  margin: auto;
+  max-width: 560px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 24px;
+}
+.crash pre {
+  white-space: pre-wrap;
+  font-size: 11px;
+  max-height: 160px;
+  overflow: auto;
+  background: #f6f7f9;
+  padding: 8px;
+}
+.modal.alert {
+  width: 520px;
+}

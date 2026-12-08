@@ -4,6 +4,7 @@ import type { Triage, PlanRecognition, DetailRecognition, ReadResult } from './a
 
 export type Img = { base64: string; mediaType: 'image/jpeg' | 'image/png' };
 export type AiOpts = { model: string; effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
+/** kind: nokey | auth | billing | rate | overloaded | network | model | too-large | refusal | parse | cancelled | other */
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string; kind: string };
 
 export interface S2PApi {
@@ -18,7 +19,14 @@ export interface S2PApi {
   detail(img: Img, hint: string, s: AiOpts): Promise<Result<DetailRecognition>>;
   read(crops: Img[], context: string[], s: AiOpts): Promise<Result<ReadResult>>;
   cancelAi(): Promise<void>;
-  openImages(): Promise<{ name: string; dataUrl: string }[]>;
+  openImages(): Promise<{ files: { name: string; dataUrl: string }[]; errors: { name: string; message: string }[] }>;
+  convertImage(name: string, bytes: Uint8Array): Promise<Result<string>>;
+  autosaveWrite(project: Project): Promise<Result<void>>;
+  autosaveRead(): Promise<{ project: Project; savedAt: string } | null>;
+  autosaveClear(): Promise<void>;
+  log(level: 'info' | 'warn' | 'error', msg: string): Promise<void>;
+  openLogs(): Promise<void>;
+  openExternal(url: string): Promise<void>;
   openProject(path?: string): Promise<Result<{ path: string; project: Project } | null>>;
   saveProject(project: Project, path: string | null): Promise<Result<string | null>>;
   exportPdf(svgs: string[], pageW: number, pageH: number, defaultName: string): Promise<Result<string | null>>;

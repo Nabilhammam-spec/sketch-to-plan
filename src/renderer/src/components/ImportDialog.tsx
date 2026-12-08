@@ -7,7 +7,8 @@ import { useStore } from '../store';
 import { api } from '../api';
 import { addDrawing } from '../actions';
 import { triageItem, recognizeItem, resolvedKind, type ImportItem, type KindChoice } from '../pipeline';
-import { loadImage, type Quad } from '../imageprep';
+import { normalizePhoto, type Quad } from '../imageprep';
+import { AiFailure, BLOCKING, KEYS_URL, BILLING_URL, openAiSettings, reportUnexpected, showAiFailure } from '../errors';
 
 const KIND_LABEL: Record<KindChoice, string> = {
   auto: 'Detect automatically',
@@ -22,48 +23,149 @@ let nid = 0;
 const THUMB = 1400;
 
 async function newItem(name: string, dataUrl: string): Promise<ImportItem> {
-  const im = await loadImage(dataUrl);
-  const s = Math.min(1, THUMB / Math.max(im.naturalWidth, im.naturalHeight));
-  return { id: `imp${++nid}`, name, dataUrl, kind: 'auto', title: '', hint: '', levelOrder: null, status: 'new', imgW: Math.round(im.naturalWidth * s), imgH: Math.round(im.naturalHeight * s), quad: null, rotation: 0 };
+  const ph = await normalizePhoto(dataUrl);
+  const s = Math.min(1, THUMB / Math.max(ph.width, ph.height));
+  return { id: `imp${++nid}`, name, dataUrl: ph.dataUrl, kind: 'auto', title: '', hint: '', levelOrder: null, status: 'new', imgW: Math.round(ph.width * s), imgH: Math.round(ph.height * s), quad: null, rotation: 0 };
 }
 
-/** Read the given items in the background, adding each drawing as it finishes. */
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Read the given items in the background, adding each drawing as it finishes. Never throws. */
 export async function runRecognition(items: ImportItem[]) {
   const st = useStore.getState();
   const signal = { cancelled: false };
   let added = 0;
+  let blocking: AiFailure | null = null;
+  const failed: { item: ImportItem; message: string }[] = [];
   // floors without an explicit level go above the existing ones, in import order
   let nextLevel = floorsOf(st.project).length;
   const queue = items.map((it) => (resolvedKind(it) === 'floor-plan' && it.levelOrder === null ? { ...it, levelOrder: nextLevel++ } : it));
+  const cancel = () => {
+    signal.cancelled = true;
+    api.cancelAi();
+  };
   await Promise.all(
     queue.map(async (it, i) => {
       const id = `rec-${it.id}`;
       const label = `Reading ${it.title || it.triage?.title || it.name}`;
-      const cancel = () => {
-        signal.cancelled = true;
-        api.cancelAi();
-      };
       // stagger starts a little so the API isn't hit with everything at once
       await new Promise((r) => setTimeout(r, i * 400));
+      if (signal.cancelled) return;
       useStore.getState().job({ id, label, progress: 0.02, cancel });
       try {
         const d = await recognizeItem(it, useStore.getState().project, (stage, frac) => useStore.getState().job({ id, label, progress: frac, detail: stage, cancel }), signal);
-        addDrawing(d);
-        added++;
+        if (!signal.cancelled) {
+          addDrawing(d);
+          added++;
+        }
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!signal.cancelled) useStore.getState().toast(`${it.name}: ${msg}`, 'error');
+        const kind = e instanceof AiFailure ? e.kind : 'other';
+        if (kind === 'cancelled' || signal.cancelled) return;
+        if (BLOCKING.has(kind)) {
+          // the same problem will hit every other sketch: stop them and ask once
+          if (!blocking) blocking = e as AiFailure;
+          cancel();
+          return;
+        }
+        if (!(e instanceof AiFailure)) reportUnexpected('recognize', e);
+        failed.push({ item: it, message: errMsg(e) });
       } finally {
         useStore.getState().endJob(id);
       }
     })
   );
   const s2 = useStore.getState();
+  if (blocking) {
+    const b = blocking as AiFailure;
+    showAiFailure(b.kind, b.message);
+    return;
+  }
+  if (failed.length) {
+    const names = failed.map((f) => `• ${f.item.title || f.item.name}: ${f.message}`).join('\n');
+    s2.set({
+      alert: {
+        title: failed.length === 1 ? 'One sketch could not be read' : `${failed.length} sketches could not be read`,
+        message: `${added ? `${added} sketch(es) were read successfully. ` : ''}These were not:`,
+        detail: names,
+        actions: [{ label: 'Try again', primary: true, run: () => (s2.set({ alert: null }), runRecognition(failed.map((f) => f.item))) }, { label: 'Close' }],
+      },
+    });
+  }
   if (added) {
     s2.toast(`${added} drawing(s) ready${s2.project.settings.automaticMode ? '' : ' — check the Review list'}.`, 'ok');
     const uncertain = s2.project.drawings.some((d) => d.readings.some((r) => !r.accepted && r.confidence < 0.8));
-    if (uncertain && !s2.project.settings.automaticMode) s2.set({ dialog: 'readcheck' });
+    if (uncertain && !s2.project.settings.automaticMode && !failed.length) s2.set({ dialog: 'readcheck' });
   }
+}
+
+type Conn = { state: 'checking' } | { state: 'ok' } | { state: 'failed'; kind: string; message: string };
+
+/** Shown inside the import dialog until Claude is reachable with a working key. */
+function ConnectPanel({ conn, onRetry }: { conn: Conn; onRetry: () => void }) {
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (conn.state !== 'failed') return null;
+  const needsKey = conn.kind === 'nokey' || conn.kind === 'auth';
+  const save = async () => {
+    setBusy(true);
+    setErr(null);
+    const r = await api.setKey(key);
+    if (!r.ok) {
+      setErr(r.error);
+      setBusy(false);
+      return;
+    }
+    setKey('');
+    setBusy(false);
+    onRetry();
+  };
+  return (
+    <div className="connect">
+      <div className="connect-text">
+        <b>{conn.kind === 'nokey' ? 'Connect to Claude to read sketches' : conn.kind === 'auth' ? 'Your API key was not accepted' : conn.kind === 'billing' ? 'Your Anthropic account is out of credits' : conn.kind === 'network' ? 'Cannot reach Claude' : 'Claude is not available right now'}</b>
+        <p className="small">
+          {conn.kind === 'nokey'
+            ? 'Sketch to Plan uses Claude to read your drawings. Paste your Anthropic API key below — it is stored encrypted on this computer and is only sent to Anthropic.'
+            : conn.message}
+        </p>
+      </div>
+      {needsKey && (
+        <div className="btnrow">
+          <input type="password" className="key-input" value={key} placeholder="sk-ant-…" autoFocus onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && key.trim() && save()} />
+          <button className="primary small" disabled={!key.trim() || busy} onClick={save}>
+            {busy ? 'Checking…' : 'Save and connect'}
+          </button>
+          <button className="small ghost" onClick={() => api.openExternal(KEYS_URL)}>
+            Get a key ↗
+          </button>
+        </div>
+      )}
+      {conn.kind === 'billing' && (
+        <div className="btnrow">
+          <button className="primary small" onClick={() => api.openExternal(BILLING_URL)}>
+            Add credits ↗
+          </button>
+          <button className="small" onClick={onRetry}>
+            I've added credits — check again
+          </button>
+        </div>
+      )}
+      {!needsKey && conn.kind !== 'billing' && (
+        <div className="btnrow">
+          <button className="small primary" onClick={onRetry}>
+            Try again
+          </button>
+          {conn.kind === 'model' && (
+            <button className="small" onClick={openAiSettings}>
+              Open Settings
+            </button>
+          )}
+        </div>
+      )}
+      {err && <div className="err small">{err}</div>}
+    </div>
+  );
 }
 
 function Corners({ item, onChange }: { item: ImportItem; onChange: (q: Quad) => void }) {
@@ -111,58 +213,124 @@ function Corners({ item, onChange }: { item: ImportItem; onChange: (q: Quad) => 
 export function ImportDialog() {
   const project = useStore((s) => s.project);
   const [items, setItems] = useState<ImportItem[]>([]);
+  const [rejected, setRejected] = useState<{ name: string; message: string }[]>([]);
   const [cur, setCur] = useState<string | null>(null);
   const [hover, setHover] = useState(false);
+  const [loading, setLoading] = useState(0);
+  const [conn, setConn] = useState<Conn>({ state: 'checking' });
+  const connRef = useRef<Conn>(conn);
+  connRef.current = conn;
+  const itemsRef = useRef<ImportItem[]>(items);
+  itemsRef.current = items;
   const close = () => useStore.getState().set({ dialog: null });
   const auto = project.settings.automaticMode;
   const patch = (id: string, p: Partial<ImportItem>) => setItems((xs) => xs.map((x) => (x.id === id ? { ...x, ...p } : x)));
 
-  const add = async (files: { name: string; dataUrl: string }[]) => {
-    const made = await Promise.all(files.map((f) => newItem(f.name, f.dataUrl)));
-    setItems((xs) => [...xs, ...made]);
-    if (made[0]) setCur(made[0].id);
-    // triage in parallel
-    const triaged = await Promise.all(
-      made.map(async (it) => {
-        patch(it.id, { status: 'triaging' });
+  /** Ask the AI what each photo is. Skipped (manual choices still work) when not connected. */
+  const triageAll = async (list: ImportItem[]): Promise<ImportItem[]> => {
+    if (connRef.current.state !== 'ok') return list;
+    return Promise.all(
+      list.map(async (it) => {
+        patch(it.id, { status: 'triaging', error: undefined });
         try {
           const t = await triageItem(it, useStore.getState().project);
           setItems((xs) => xs.map((x) => (x.id === it.id ? { ...t, kind: x.kind, title: x.title || t.title, hint: x.hint, levelOrder: x.levelOrder } : x)));
           return t;
         } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
+          const kind = e instanceof AiFailure ? e.kind : 'other';
+          if (BLOCKING.has(kind) || kind === 'network') setConn({ state: 'failed', kind, message: errMsg(e) });
+          const msg = BLOCKING.has(kind) ? undefined : `Could not detect the drawing type automatically (${errMsg(e)}). Choose it below.`;
           patch(it.id, { status: 'ready', error: msg });
-          return { ...it, status: 'ready' as const, error: msg };
+          return { ...it, status: 'ready' as const, error: msg ?? 'not connected' };
         }
       })
     );
-    if (auto && triaged.every((t) => !t.error)) {
+  };
+
+  const check = async () => {
+    setConn({ state: 'checking' });
+    const r = await api.testKey(useStore.getState().project.settings.model);
+    const next: Conn = r.ok ? { state: 'ok' } : { state: 'failed', kind: r.kind, message: r.error };
+    setConn(next);
+    connRef.current = next;
+    // photos added before the connection worked can now be looked at
+    if (next.state === 'ok') triageAll(itemsRef.current.filter((x) => !x.triage && x.status !== 'triaging'));
+    return next;
+  };
+
+  const add = async (files: { name: string; dataUrl: string }[], errors: { name: string; message: string }[] = []) => {
+    setRejected((r) => [...r, ...errors]);
+    if (!files.length) return;
+    setLoading((n) => n + files.length);
+    const made: ImportItem[] = [];
+    for (const f of files) {
+      try {
+        made.push(await newItem(f.name, f.dataUrl));
+      } catch (e) {
+        setRejected((r) => [...r, { name: f.name, message: errMsg(e) }]);
+      } finally {
+        setLoading((n) => n - 1);
+      }
+    }
+    if (!made.length) return;
+    setItems((xs) => [...xs, ...made]);
+    setCur(made[0].id);
+    const triaged = await triageAll(made);
+    if (auto && connRef.current.state === 'ok' && triaged.every((t) => !t.error)) {
       close();
       runRecognition(triaged);
     }
   };
 
-  const pick = async () => add(await api.openImages());
+  const pick = async () => {
+    try {
+      const r = await api.openImages();
+      await add(r.files, r.errors);
+    } catch (e) {
+      reportUnexpected('import pick', e);
+    }
+  };
 
   useEffect(() => {
-    if (!items.length) pick();
+    check().then((c) => {
+      // open the file picker straight away only when everything is ready
+      if (c.state === 'ok' && !itemsRef.current.length) pick();
+    });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setHover(false);
-    const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
-    const read = (f: File) =>
-      new Promise<string>((res) => {
-        const fr = new FileReader();
-        fr.onload = () => res(String(fr.result));
-        fr.readAsDataURL(f);
-      });
-    add(await Promise.all(files.map(async (f) => ({ name: f.name, dataUrl: await read(f) }))));
+    const all = [...e.dataTransfer.files];
+    const files: { name: string; dataUrl: string }[] = [];
+    const errors: { name: string; message: string }[] = [];
+    for (const f of all) {
+      try {
+        if (/\.(heic|heif)$/i.test(f.name) || /heic|heif/i.test(f.type)) {
+          const r = await api.convertImage(f.name, new Uint8Array(await f.arrayBuffer()));
+          if (!r.ok) throw new Error(r.error);
+          files.push({ name: f.name, dataUrl: r.value });
+        } else if (f.type.startsWith('image/')) {
+          files.push({
+            name: f.name,
+            dataUrl: await new Promise<string>((res, rej) => {
+              const fr = new FileReader();
+              fr.onload = () => res(String(fr.result));
+              fr.onerror = () => rej(new Error('The file could not be read.'));
+              fr.readAsDataURL(f);
+            }),
+          });
+        } else errors.push({ name: f.name, message: 'Not a photo. Use JPEG, PNG or HEIC images of your sketches.' });
+      } catch (err) {
+        errors.push({ name: f.name, message: errMsg(err) });
+      }
+    }
+    add(files, errors);
   };
 
   const item = items.find((x) => x.id === cur);
-  const busy = items.some((x) => x.status === 'triaging');
+  const busy = items.some((x) => x.status === 'triaging') || loading > 0;
+  const connected = conn.state === 'ok';
   const start = () => {
     close();
     runRecognition(items);
@@ -186,6 +354,20 @@ export function ImportDialog() {
             ✕
           </button>
         </div>
+        {conn.state === 'checking' && <div className="muted small pad0">Checking the connection to Claude…</div>}
+        <ConnectPanel conn={conn} onRetry={check} />
+        {rejected.length > 0 && (
+          <div className="rejected">
+            {rejected.map((r, i) => (
+              <div key={i} className="small">
+                ⚠ <b>{r.name || 'Photos'}</b> could not be added: {r.message}
+              </div>
+            ))}
+            <button className="ghost small" onClick={() => setRejected([])}>
+              Dismiss
+            </button>
+          </div>
+        )}
         <div className="import-body">
           <div className="import-list">
             {items.map((it) => (
@@ -194,7 +376,7 @@ export function ImportDialog() {
                 <div>
                   <div className="side-name">{it.title || it.name}</div>
                   <div className="small muted">
-                    {it.status === 'triaging' ? 'Looking at the photo…' : it.error ? '⚠ set kind manually' : KIND_LABEL[it.kind === 'auto' ? resolvedKind(it) : it.kind].split(' (')[0]}
+                    {it.status === 'triaging' ? 'Looking at the photo…' : it.kind === 'auto' && !it.triage ? (it.error ? '⚠ choose what it is' : 'Type detected when connected') : KIND_LABEL[it.kind === 'auto' ? resolvedKind(it) : it.kind].split(' (')[0]}
                   </div>
                 </div>
                 <button
@@ -273,7 +455,13 @@ export function ImportDialog() {
             </div>
           ) : (
             <div className="import-detail empty">
-              <p className="muted">Choose photos of your sketches to begin.</p>
+              <div className="dropzone">
+                <p>{loading > 0 ? 'Opening photos…' : 'Drop photos of your sketches here'}</p>
+                <button className="primary" onClick={pick}>
+                  Choose photos…
+                </button>
+                <p className="muted small">JPEG, PNG or iPhone HEIC. One floor per photo; elevations and details can be separate photos.</p>
+              </div>
             </div>
           )}
         </div>
@@ -282,8 +470,8 @@ export function ImportDialog() {
             {project.settings.consistencyRuns > 1 ? 'Each sketch is read twice independently and compared. ' : ''}Model: {project.settings.model}
           </span>
           <button onClick={close}>Cancel</button>
-          <button className="primary" disabled={!items.length || busy} onClick={start}>
-            {busy ? 'Looking at photos…' : `Read ${items.length || ''} sketch${items.length === 1 ? '' : 'es'}`}
+          <button className="primary" disabled={!items.length || busy || !connected} onClick={start} title={!connected ? 'Add your API key above first' : undefined}>
+            {loading > 0 ? 'Opening photos…' : busy ? 'Looking at photos…' : !connected ? 'Connect to Claude first' : `Read ${items.length || ''} sketch${items.length === 1 ? '' : 'es'}`}
           </button>
         </div>
       </div>

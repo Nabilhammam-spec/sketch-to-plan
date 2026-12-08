@@ -8,7 +8,7 @@ declare global {
   }
 }
 
-const noAi = <T,>(): Promise<Result<T>> => Promise.resolve({ ok: false, error: 'Sketch recognition runs in the desktop app (it needs the API key stored there).', kind: 'auth' });
+const noAi = <T,>(): Promise<Result<T>> => Promise.resolve({ ok: false, error: 'Sketch recognition runs in the desktop app (it needs the API key stored there).', kind: 'nokey' });
 
 function download(name: string, blob: Blob) {
   const a = document.createElement('a');
@@ -49,7 +49,27 @@ const browserApi: S2PApi = {
   detail: noAi,
   read: noAi,
   cancelAi: async () => {},
-  openImages: async () => Promise.all((await pickFiles('image/*', true)).map(async (f) => ({ name: f.name, dataUrl: await readDataUrl(f) }))),
+  openImages: async () => ({ files: await Promise.all((await pickFiles('image/*,.heic,.heif', true)).map(async (f) => ({ name: f.name, dataUrl: await readDataUrl(f) }))), errors: [] }),
+  convertImage: async () => ({ ok: false, error: 'HEIC photos can only be converted in the desktop app.', kind: 'other' }),
+  autosaveWrite: async (p: Project) => {
+    try {
+      localStorage.setItem('s2p.autosave', JSON.stringify({ project: p, savedAt: new Date().toISOString() }));
+    } catch {
+      /* quota: browser preview only */
+    }
+    return { ok: true, value: undefined };
+  },
+  autosaveRead: async () => {
+    try {
+      return JSON.parse(localStorage.getItem('s2p.autosave') ?? 'null');
+    } catch {
+      return null;
+    }
+  },
+  autosaveClear: async () => localStorage.removeItem('s2p.autosave'),
+  log: async (level, msg) => console[level === 'info' ? 'log' : level](msg),
+  openLogs: async () => {},
+  openExternal: async (url) => void window.open(url, '_blank'),
   openProject: async () => {
     const [f] = await pickFiles('.s2p,.json', false);
     if (!f) return { ok: true, value: null };

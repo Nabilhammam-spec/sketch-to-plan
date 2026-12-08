@@ -27,7 +27,13 @@ export function allFlags(p: Project): Flag[] {
   return [...[...s.plans.values()].flatMap((d) => d.flags), ...[...s.details.values()].flatMap((d) => d.flags)];
 }
 
-const confirmDiscard = () => !useStore.getState().dirty || window.confirm('Discard unsaved changes?');
+const confirmDiscard = () => {
+  const st = useStore.getState();
+  if (!st.dirty || !st.project.drawings.length) return true;
+  if (!window.confirm('Discard unsaved changes to this project?')) return false;
+  api.autosaveClear();
+  return true;
+};
 
 export function newProjectCmd() {
   if (!confirmDiscard()) return;
@@ -74,6 +80,7 @@ export async function saveCmd(saveAs = false) {
   if (r.value) {
     st.markSaved(r.value);
     st.toast('Saved', 'ok');
+    api.autosaveClear();
   }
   saveDefaults(st.project.settings, st.project.info);
 }
@@ -84,7 +91,13 @@ export async function exportPdfCmd(opts = { includeIssues: false, include3d: tru
   if (!p.drawings.length) return st.toast('Import a sketch first.', 'error');
   st.job({ id: 'pdf', label: 'Exporting PDF', progress: 0.3 });
   try {
-    const { svgs } = renderSheetSet(p, opts);
+    let svgs: string[];
+    try {
+      svgs = renderSheetSet(p, opts).svgs;
+    } catch (e) {
+      api.log('error', `sheet build: ${e instanceof Error ? (e.stack ?? e.message) : e}`);
+      return st.toast('The drawing set could not be built. Check the Review list for problems, or undo your last change, then try again.', 'error');
+    }
     const [w, h] = SHEET_DIMS[p.settings.sheetSize];
     const r = await api.exportPdf(svgs, w, h, p.info.name || 'Drawings');
     if (!r.ok) st.toast(`PDF export failed: ${r.error}`, 'error');
@@ -104,16 +117,21 @@ export async function exportDxfCmd() {
   const files: { name: string; content: string }[] = [];
   for (const d of p.drawings) {
     const pd = solved.plans.get(d.id);
-    if (pd) {
-      const dx = new DxfPainter(48);
-      renderPlan(dx, p, d, pd, { ...SHEET_OPTS('clean'), autoExteriorDims: true });
-      files.push({ name: `${d.name}.dxf`, content: dx.toString() });
-    }
-    const dd = solved.details.get(d.id);
-    if (dd) {
-      const dx = new DxfPainter(12);
-      renderDetail(dx, d, dd);
-      files.push({ name: `${d.name}.dxf`, content: dx.toString() });
+    try {
+      if (pd) {
+        const dx = new DxfPainter(48);
+        renderPlan(dx, p, d, pd, { ...SHEET_OPTS('clean'), autoExteriorDims: true });
+        files.push({ name: `${d.name}.dxf`, content: dx.toString() });
+      }
+      const dd = solved.details.get(d.id);
+      if (dd) {
+        const dx = new DxfPainter(12);
+        renderDetail(dx, d, dd);
+        files.push({ name: `${d.name}.dxf`, content: dx.toString() });
+      }
+    } catch (e) {
+      api.log('error', `dxf ${d.name}: ${e instanceof Error ? (e.stack ?? e.message) : e}`);
+      st.toast(`"${d.name}" could not be exported to DXF and was skipped.`, 'error');
     }
   }
   if (!files.length) return st.toast('Nothing to export yet.', 'error');

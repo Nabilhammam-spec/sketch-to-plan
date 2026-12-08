@@ -20,6 +20,18 @@ export interface Job {
   cancel?: () => void;
 }
 
+export interface AlertAction {
+  label: string;
+  primary?: boolean;
+  run?: () => void;
+}
+export interface Alert {
+  title: string;
+  message: string;
+  detail?: string;
+  actions: AlertAction[];
+}
+
 export interface Toast {
   id: number;
   text: string;
@@ -70,6 +82,8 @@ interface State {
   jobs: Job[];
   toasts: Toast[];
   dialog: null | 'import' | 'settings' | 'about' | 'readcheck';
+  settingsTab: 'ai' | 'drawing' | 'titleblock' | 'walls';
+  alert: Alert | null;
   zoomFitTick: number;
   focus: { x: number; y: number; tick: number } | null;
 
@@ -107,6 +121,8 @@ export const useStore = create<State>((set, get) => ({
   jobs: [],
   toasts: [],
   dialog: null,
+  settingsTab: 'ai',
+  alert: null,
   zoomFitTick: 0,
   focus: null,
 

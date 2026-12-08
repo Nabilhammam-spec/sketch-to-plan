@@ -17,6 +17,7 @@
   "license": "UNLICENSED",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
+    "heic-convert": "^2.1.0",
     "jszip": "^3.10.2",
     "polygon-clipping": "^0.15.7",
     "react": "^19.3.1",
@@ -26,6 +27,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@types/heic-convert": "^2.1.1",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",

@@ -9,7 +9,7 @@ export async function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   return new Promise((res, rej) => {
     const im = new Image();
     im.onload = () => res(im);
-    im.onerror = () => rej(new Error('This image format could not be opened. Save the photo as JPEG or PNG (iPhone HEIC photos need converting).'));
+    im.onerror = () => rej(new Error('This image could not be opened. It may be damaged, or in a format other than JPEG, PNG or HEIC.'));
     im.src = dataUrl;
   });
 }
@@ -174,4 +174,23 @@ export async function crop(im: HTMLImageElement, box: { x: number; y: number; w:
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(im, x, y, w, h, 0, 0, c.width, c.height);
   return c.toDataURL('image/png');
+}
+
+/** Make an imported photo safe to work with: decodable, not absurdly large, at least readable size. */
+export async function normalizePhoto(dataUrl: string): Promise<{ dataUrl: string; width: number; height: number }> {
+  const im = await loadImage(dataUrl);
+  const W = im.naturalWidth,
+    H = im.naturalHeight;
+  if (!W || !H) throw new Error('This image appears to be empty or damaged.');
+  if (Math.max(W, H) < 500) throw new Error(`This image is only ${W}×${H} pixels — too small to read handwriting. Use the original photo from the phone.`);
+  const MAX = 4000;
+  if (Math.max(W, H) <= MAX) return { dataUrl, width: W, height: H };
+  const s = MAX / Math.max(W, H);
+  const c = document.createElement('canvas');
+  c.width = Math.round(W * s);
+  c.height = Math.round(H * s);
+  const ctx = c.getContext('2d');
+  if (!ctx) throw new Error('Not enough memory to open this photo. Close other programs and try again.');
+  ctx.drawImage(im, 0, 0, c.width, c.height);
+  return { dataUrl: c.toDataURL('image/jpeg', 0.9), width: c.width, height: c.height };
 }

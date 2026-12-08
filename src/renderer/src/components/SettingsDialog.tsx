@@ -6,13 +6,14 @@ import { formatInches } from '@core/units';
 import { useStore, saveDefaults } from '../store';
 import { api } from '../api';
 import { Field, LenInput, TextInput } from './Inspector';
+import { KEYS_URL } from '../errors';
 
 type Tab = 'ai' | 'drawing' | 'titleblock' | 'walls';
 
 const MATERIALS: Material[] = ['siding', 'brick', 'air', 'wrb', 'sheathing', 'stud', 'stud-insulated', 'gypsum', 'concrete', 'cmu'];
 
 export function SettingsDialog() {
-  const [tab, setTab] = useState<Tab>('ai');
+  const [tab, setTab] = useState<Tab>(useStore.getState().settingsTab);
   const close = () => {
     const p = useStore.getState().project;
     saveDefaults(p.settings, p.info);
@@ -72,14 +73,19 @@ function AiTab() {
   }, []);
   const save = async () => {
     setBusy(true);
-    const r = await api.setKey(key.trim());
-    setBusy(false);
-    if (!r.ok) setMsg({ ok: false, text: r.error });
-    else {
-      setKey('');
-      setMsg({ ok: true, text: 'Key saved (encrypted with your Windows account).' });
-      refresh();
+    setMsg(null);
+    const r = await api.setKey(key);
+    if (!r.ok) {
+      setBusy(false);
+      setMsg({ ok: false, text: r.error });
+      return;
     }
+    setKey('');
+    refresh();
+    // check it straight away so a typo is caught now, not halfway through an import
+    const t = await api.testKey(s.model);
+    setBusy(false);
+    setMsg(t.ok ? { ok: true, text: `Key saved and working — connected to ${t.value}.` } : { ok: false, text: `Key saved, but it does not work yet: ${t.error}` });
   };
   const test = async () => {
     setBusy(true);
@@ -93,17 +99,20 @@ function AiTab() {
       <h3>Connection</h3>
       {!api.isElectron && <p className="err small">You are in the browser preview. AI reading only works in the desktop app.</p>}
       <p className="small">
-        {status?.stored ? '✓ An API key is stored on this computer.' : status?.env ? '✓ Using the ANTHROPIC_API_KEY environment variable / Claude Console sign-in.' : 'No key stored. Sign in with `ant auth login` in a terminal, or paste an Anthropic API key below.'}
+        {status?.stored ? '✓ An API key is stored on this computer.' : status?.env ? '✓ Using the ANTHROPIC_API_KEY environment variable / Claude Console sign-in.' : 'Not connected yet. Paste your Anthropic API key below (create one with "Get a key").'}
       </p>
       <Field label="Anthropic API key" hint="Stored encrypted on this computer only; never saved in project files.">
-        <input type="password" value={key} placeholder={status?.stored ? '•••••••• (stored)' : 'sk-ant-…'} onChange={(e) => setKey(e.target.value)} />
+        <input type="password" value={key} placeholder={status?.stored ? '•••••••• (stored)' : 'sk-ant-…'} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && key.trim() && save()} />
       </Field>
       <div className="btnrow">
         <button className="primary small" disabled={!key.trim() || busy} onClick={save}>
           Save key
         </button>
         <button className="small" disabled={busy} onClick={test}>
-          Test connection
+          {busy ? 'Checking…' : 'Test connection'}
+        </button>
+        <button className="small ghost" onClick={() => api.openExternal(KEYS_URL)}>
+          Get a key ↗
         </button>
         {status?.stored && (
           <button
@@ -206,8 +215,9 @@ function TitleTab() {
   const info = useStore((st) => st.project.info);
   const set = (k: keyof typeof info) => (v: string) => up((p) => ((p.info as unknown as Record<string, string>)[k] = v));
   const pickLogo = async () => {
-    const [f] = await api.openImages();
-    if (f) up((p) => (p.info.logoDataUrl = f.dataUrl));
+    const { files, errors } = await api.openImages();
+    if (errors[0]) useStore.getState().toast(`${errors[0].name}: ${errors[0].message}`, 'error');
+    if (files[0]) up((p) => (p.info.logoDataUrl = files[0].dataUrl));
   };
   return (
     <div className="form">

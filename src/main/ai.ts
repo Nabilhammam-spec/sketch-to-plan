@@ -13,10 +13,36 @@ export interface AiSettings {
 export class AiError extends Error {
   constructor(
     message: string,
-    public kind: 'auth' | 'rate' | 'overloaded' | 'refusal' | 'parse' | 'network' | 'other'
+    public kind: AiErrorKind
   ) {
     super(message);
   }
+}
+
+export type AiErrorKind = 'nokey' | 'auth' | 'billing' | 'rate' | 'overloaded' | 'network' | 'model' | 'too-large' | 'refusal' | 'parse' | 'cancelled' | 'other';
+
+/** Turn anything the SDK or network can throw into a plain-language AiError with a kind the UI can act on. */
+export function toAiError(e: unknown, model?: string): AiError {
+  if (e instanceof AiError) return e;
+  const msg = e instanceof Error ? e.message : String(e);
+  const name = e instanceof Error ? e.name : '';
+  if (e instanceof Anthropic.APIUserAbortError || name === 'AbortError' || /aborted/i.test(msg)) return new AiError('Cancelled.', 'cancelled');
+  if (name === 'CredentialsError' || /could not resolve authentication|api[_ ]?key.*(missing|empty)/i.test(msg))
+    return new AiError('Sketch to Plan is not connected to Claude yet. Add your Anthropic API key in Settings.', 'nokey');
+  if (/credit balance|billing|purchase credits|plan limit/i.test(msg))
+    return new AiError('Your Anthropic account is out of credits. Add credits in the Anthropic Console (Billing), then try again.', 'billing');
+  if (e instanceof Anthropic.AuthenticationError) return new AiError('Your API key was not accepted. It may be mistyped, revoked or expired. Paste a new key in Settings.', 'auth');
+  if (e instanceof Anthropic.PermissionDeniedError) return new AiError('This API key is not allowed to use Claude for this request. Check the key and your account permissions in the Anthropic Console.', 'auth');
+  if (e instanceof Anthropic.NotFoundError) return new AiError(`The model "${model ?? 'selected'}" is not available on your account. Choose another model in Settings.`, 'model');
+  if (e instanceof Anthropic.RateLimitError) return new AiError('Claude is receiving too many requests from your account right now. Wait a minute and try again.', 'rate');
+  if (e instanceof Anthropic.APIError && e.status === 413) return new AiError('This photo is too large to send. Try a smaller photo or crop it.', 'too-large');
+  if (e instanceof Anthropic.InternalServerError || (e instanceof Anthropic.APIError && (e.status === 529 || e.status === 503)))
+    return new AiError('Claude is busy right now. Wait a few minutes and try again.', 'overloaded');
+  if (e instanceof Anthropic.APIConnectionTimeoutError) return new AiError('Claude took too long to answer. Check your internet connection and try again.', 'network');
+  if (e instanceof Anthropic.APIConnectionError || /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|network|fetch failed/i.test(msg))
+    return new AiError('Could not reach Claude. Check your internet connection and try again.', 'network');
+  if (e instanceof Anthropic.BadRequestError) return new AiError(`Claude could not accept this request: ${msg.replace(/\s*\(request_id[^)]*\)/, '')}`, 'other');
+  return new AiError(`Something went wrong while talking to Claude: ${msg}`, 'other');
 }
 
 let clientKey: string | null | undefined;
@@ -37,8 +63,8 @@ function imageBlock(img: Img) {
 }
 
 async function structured<S extends z.ZodType>(apiKey: string | null, s: AiSettings, schema: S, content: Anthropic.Beta.Messages.BetaContentBlockParam[], maxTokens: number, signal?: AbortSignal): Promise<z.infer<S>> {
-  const c = getClient(apiKey);
   try {
+    const c = getClient(apiKey);
     const stream = c.beta.messages.stream(
       {
         model: s.model,
@@ -52,21 +78,13 @@ async function structured<S extends z.ZodType>(apiKey: string | null, s: AiSetti
       { signal }
     );
     const msg = await stream.finalMessage();
-    if (msg.stop_reason === 'refusal') throw new AiError('The model declined to read this image. Try a clearer photo or crop.', 'refusal');
-    if (msg.stop_reason === 'max_tokens') throw new AiError('The sketch had more content than fits in one response. Try splitting the photo.', 'parse');
+    if (msg.stop_reason === 'refusal') throw new AiError('Claude declined to read this image. Try a clearer photo, or crop it to just the drawing.', 'refusal');
+    if (msg.stop_reason === 'max_tokens') throw new AiError('This sketch has more on it than can be read in one go. Try cropping it into separate photos (for example one floor or one detail per photo).', 'parse');
     const parsed = msg.parsed_output as z.infer<S> | null;
-    if (!parsed) throw new AiError('The response could not be read as structured data.', 'parse');
+    if (!parsed) throw new AiError('Claude\'s answer could not be understood. Please try again.', 'parse');
     return parsed;
   } catch (e) {
-    if (e instanceof AiError) throw e;
-    if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) throw new AiError('The API key was rejected. Check it in Settings.', 'auth');
-    if (e instanceof Anthropic.RateLimitError) throw new AiError('Rate limited by the API. Wait a minute and try again.', 'rate');
-    if (e instanceof Anthropic.InternalServerError) throw new AiError('The API is overloaded or had an error. Try again shortly.', 'overloaded');
-    if (e instanceof Anthropic.APIConnectionError) throw new AiError('Could not reach the API. Check the internet connection.', 'network');
-    if (e instanceof Anthropic.APIError) throw new AiError(`API error ${e.status ?? ''}: ${e.message}`, 'other');
-    const msg = e instanceof Error ? e.message : String(e);
-    if (/api key|apiKey|authentication/i.test(msg)) throw new AiError('No API key found. Add one in Settings (or sign in with `ant auth login`).', 'auth');
-    throw new AiError(msg, 'other');
+    throw toAiError(e, s.model);
   }
 }
 
@@ -93,14 +111,10 @@ export function readCrops(apiKey: string | null, s: AiSettings, crops: Img[], co
 }
 
 export async function testKey(apiKey: string | null, model: string): Promise<string> {
-  const c = getClient(apiKey);
   try {
-    const m = await c.models.retrieve(model);
+    const m = await getClient(apiKey).models.retrieve(model);
     return m.display_name ?? model;
   } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError) throw new AiError('The API key was rejected.', 'auth');
-    if (e instanceof Anthropic.NotFoundError) throw new AiError(`Model ${model} is not available to this key.`, 'other');
-    if (e instanceof Anthropic.APIConnectionError) throw new AiError('Could not reach the API.', 'network');
-    throw new AiError(e instanceof Error ? e.message : String(e), 'other');
+    throw toAiError(e, model);
   }
 }
