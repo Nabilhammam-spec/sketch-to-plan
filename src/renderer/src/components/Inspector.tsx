@@ -5,7 +5,76 @@ import { formatFtIn, parseLength, parseDimText, formatInches } from '@core/units
 import { FIXTURE_LABELS, FIXTURE_SIZES, wallThickness } from '@core/defaults';
 import { unitCode } from '@core/rules/cabinets';
 import { useStore } from '../store';
-import { useSolved, deleteSelection } from '../actions';
+import { useSolved, deleteSelection, solvedFor } from '../actions';
+import { moveWallLine, moveOpening, setRoomSize, wallMoveAxis } from '@core/edit';
+import type { Plan } from '@core/types';
+import type { PlanDerived, RoomGeom } from '@core/plan';
+
+/** Run a plan edit against the latest solved geometry; shows the reason and changes nothing if it is refused. */
+function applyEdit(drawingId: string, fn: (plan: Plan, pd: PlanDerived) => string | null | void): boolean {
+  const st = useStore.getState();
+  const d = st.project.drawings.find((x) => x.id === drawingId);
+  const pd = solvedFor(st.project).plans.get(drawingId);
+  if (!d?.plan || !pd) return false;
+  const err = fn(structuredClone(d.plan), pd);
+  if (err) {
+    st.toast(err, 'error');
+    return false;
+  }
+  st.updateDrawing(drawingId, (x) => void fn(x.plan!, pd));
+  return true;
+}
+
+function RoomSize({ drawing, room }: { drawing: Drawing; room: RoomGeom }) {
+  const [xSide, setXSide] = useState<'min' | 'max'>('max');
+  const [ySide, setYSide] = useState<'min' | 'max'>('max');
+  const set = (axis: 'x' | 'y', v: number | null) => {
+    if (v === null || v < 12) return void useStore.getState().toast('Enter a size of at least 1 ft.', 'error');
+    applyEdit(drawing.id, (p, pd) => setRoomSize(p, pd, room, axis, v, axis === 'x' ? xSide : ySide));
+  };
+  const round = (v: number) => Math.round(v * 16) / 16;
+  return (
+    <div className="room-size">
+      <div className="row2">
+        <Field label="Width (clear)">
+          <LenInput value={round(room.width)} onChange={(v) => set('x', v)} />
+        </Field>
+        <Field label="Wall that moves">
+          <Select value={xSide} options={[{ v: 'max', l: 'Right' }, { v: 'min', l: 'Left' }]} onChange={setXSide} />
+        </Field>
+      </div>
+      <div className="row2">
+        <Field label="Depth (clear)">
+          <LenInput value={round(room.depth)} onChange={(v) => set('y', v)} />
+        </Field>
+        <Field label="Wall that moves">
+          <Select value={ySide} options={[{ v: 'max', l: 'Bottom' }, { v: 'min', l: 'Top' }]} onChange={setYSide} />
+        </Field>
+      </div>
+      <p className="muted small">Neighbouring rooms grow or shrink to match, and the written dimensions update.</p>
+    </div>
+  );
+}
+
+function MoveWall({ drawing, wallId }: { drawing: Drawing; wallId: string }) {
+  const axis = drawing.plan ? wallMoveAxis(drawing.plan, wallId) : null;
+  const [amt, setAmt] = useState<number | null>(12);
+  const go = (sign: 1 | -1) => amt && applyEdit(drawing.id, (p, pd) => moveWallLine(p, pd, wallId, sign * amt));
+  const [neg, pos] = axis === 'x' ? ['◀ Left', 'Right ▶'] : axis === 'y' ? ['▲ Up', 'Down ▼'] : ['◀ Out', 'In ▶'];
+  return (
+    <Field label="Move wall by" hint="Or drag the wall. Arrow keys move it 1&quot; (Shift = 1 ft).">
+      <div className="move-wall">
+        <LenInput value={amt} onChange={setAmt} />
+        <button className="small" onClick={() => go(-1)}>
+          {neg}
+        </button>
+        <button className="small" onClick={() => go(1)}>
+          {pos}
+        </button>
+      </div>
+    </Field>
+  );
+}
 
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
   return (
@@ -99,6 +168,7 @@ export function Inspector({ drawing }: { drawing: Drawing }) {
         {title('Wall')}
         {prov(w.prov)}
         {g && <div className="kv">Length {formatFtIn(g.length)} (centreline) · {g.exterior ? 'Exterior' : 'Interior'}{pd?.estimatedWalls.has(w.id) ? ' · position estimated' : ''}</div>}
+        {g && <MoveWall drawing={drawing} wallId={w.id} />}
         <Field label="Kind">
           <Select<WallKind> value={w.kind} options={[{ v: 'wall', l: 'Full-height wall' }, { v: 'low-wall', l: 'Low / half wall' }, { v: 'separator', l: 'Room separator (no wall)' }]} onChange={(v) => upw((x) => (x.kind = v))} />
         </Field>
@@ -175,7 +245,7 @@ export function Inspector({ drawing }: { drawing: Drawing }) {
     return (
       <div className="inspector">
         {title('Wall corner')}
-        <p className="muted">Drag to move. Positions fixed by written dimensions don’t move — change the dimension instead.</p>
+        <p className="muted">Drag to move. Corners fixed by written dimensions don’t move — to move a whole wall, select the wall and drag it instead.</p>
       </div>
     );
   }
@@ -190,7 +260,17 @@ export function Inspector({ drawing }: { drawing: Drawing }) {
       <div className="inspector">
         {title(isDoor ? `Door ${o.mark}` : `Window ${o.mark}`)}
         {prov(o.prov)}
-        {g && <div className="kv">{g.roomName || '—'} · centre {formatFtIn(g.offset)} from wall end</div>}
+        {g && <div className="kv">{g.roomName || '—'}</div>}
+        {g && (
+          <div className="row2">
+            <Field label="Centre from wall end">
+              <LenInput value={Math.round(g.offset * 16) / 16} onChange={(v) => v !== null && applyEdit(drawing.id, (p, cur) => void moveOpening(p, cur, o.id, g.wall.id, Math.max(o.width / 2, Math.min(g.wall.length - o.width / 2, v))))} />
+            </Field>
+            <Field label="Edge from wall end">
+              <LenInput value={Math.round((g.offset - o.width / 2) * 16) / 16} onChange={(v) => v !== null && applyEdit(drawing.id, (p, cur) => void moveOpening(p, cur, o.id, g.wall.id, Math.max(o.width / 2, Math.min(g.wall.length - o.width / 2, v + o.width / 2))))} />
+            </Field>
+          </div>
+        )}
         <Field label="Kind">
           <Select
             value={o.kind}
@@ -319,6 +399,7 @@ export function Inspector({ drawing }: { drawing: Drawing }) {
         <Field label="Name">
           <TextInput value={r.name} autoFocus={r.prov.source === 'user'} onChange={(v) => upr((x) => (x.name = v))} />
         </Field>
+        {g && pd && <RoomSize drawing={drawing} room={g} />}
         <Field label="Ceiling height" hint="Blank = level default">
           <LenInput value={r.ceilingHeight ?? null} allowNull placeholder="level default" onChange={(v) => upr((x) => (x.ceilingHeight = v ?? undefined))} />
         </Field>

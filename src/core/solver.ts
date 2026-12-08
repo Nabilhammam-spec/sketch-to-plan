@@ -10,6 +10,7 @@
 export interface AxisVar {
   id: string;
   hint: number;
+  exact?: boolean; // placed deliberately: estimate is not rounded
 }
 
 export interface AxisConstraint {
@@ -150,12 +151,15 @@ export function solveAxis(
   }
   // reference frame: shift the main component so its hint fit is exact; round others relative to it
   const mainOff = main ? offsets.get(main)! : 0;
+  const exact = new Set(vars.filter((v) => v.exact).map((v) => v.id));
   for (const [r, members] of comps) {
     let off = offsets.get(r)!;
-    if (r !== main) off = mainOff + Math.round((off - mainOff) / roundTo) * roundTo;
+    // a free-standing variable the user placed keeps its exact position
+    const round = r !== main && !(members.length === 1 && exact.has(members[0]));
+    if (round) off = mainOff + Math.round((off - mainOff) / roundTo) * roundTo;
     for (const m of members) {
       const p = off + find(m)[1];
-      pos.set(m, r !== main && members.length === 1 ? mainOff + Math.round((p - mainOff) / roundTo) * roundTo : p);
+      pos.set(m, round && members.length === 1 ? mainOff + Math.round((p - mainOff) / roundTo) * roundTo : p);
       component.set(m, r);
     }
   }

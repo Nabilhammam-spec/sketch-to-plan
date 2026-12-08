@@ -52,6 +52,9 @@ export interface PlanNode {
   hy: number;
   x: number; // solved position
   y: number;
+  // hint set exactly by the user on that axis (a moved wall): not rounded to whole inches
+  placedX?: boolean;
+  placedY?: boolean;
 }
 
 export type WallKind = 'wall' | 'low-wall' | 'separator';

@@ -72,6 +72,7 @@ export interface RoomGeom {
   id: string;
   name: string;
   labelIds: string[];
+  walls: string[]; // wall ids around the room, one per polygon edge
   poly: Pt[]; // centreline polygon
   clear: Pt[]; // finish-face polygon
   area: number; // sq in (clear)
@@ -342,7 +343,8 @@ export function solvePlan(project: Project, drawing: Drawing, levelBelowHeights?
   }
   const solve = (axis: 'x' | 'y') => {
     const hints = axis === 'x' ? hx : hy;
-    const vars: AxisVar[] = [...hints].map(([id, hint]) => ({ id, hint }));
+    const placed = new Set(plan.nodes.filter((n) => (axis === 'x' ? n.placedX : n.placedY)).map((n) => groupOf(axis, n.id)));
+    const vars: AxisVar[] = [...hints].map(([id, hint]) => ({ id, hint, exact: placed.has(id) }));
     return solveAxis(vars, cons[axis], { tolerance: tol, roundEstimatesTo: 1 });
   };
   const sx = solve('x'),
@@ -434,6 +436,7 @@ export function solvePlan(project: Project, drawing: Drawing, levelBelowHeights?
         id: labels[0]?.id ?? `face${i}`,
         name,
         labelIds: labels.map((l) => l.id),
+        walls: f.edges,
         poly,
         clear,
         area: Math.abs(polygonArea(clear)),

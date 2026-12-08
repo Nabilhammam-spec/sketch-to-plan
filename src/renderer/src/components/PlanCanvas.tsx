@@ -8,10 +8,12 @@ import { SvgPainter } from '@core/render/painter';
 import { renderPlan, EDITOR_OPTS } from '@core/render/plan';
 import { renderDetail } from '@core/render/detail';
 import { primGeom } from '@core/detail';
-import { projectT, dist, uid, lerp, distToSegment } from '@core/geometry';
+import { projectT, dist, uid, lerp, distToSegment, pointInPolygon, dot, sub } from '@core/geometry';
+import { moveWallLine, moveOpening, wallMoveAxis } from '@core/edit';
+import { formatFtIn } from '@core/units';
 import { defaultExteriorTypeId } from '@core/defaults';
 import { useStore, type Selection } from '../store';
-import { useSolved, selectById } from '../actions';
+import { useSolved, selectById, solvedFor } from '../actions';
 
 // editor line weights as if plotted at 1/4" = 1'-0" (plans) or 1" = 1'-0" (details)
 const paperFor = (isPlan: boolean) => (isPlan ? 48 : 12);
@@ -39,7 +41,10 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
   const [cursor, setCursor] = useState<Pt | null>(null);
   const [wallStart, setWallStart] = useState<Pt | null>(null);
   const [dimFirst, setDimFirst] = useState<string | null>(null);
-  const drag = useRef<null | { kind: 'pan'; sx: number; sy: number; vx: number; vy: number } | { kind: 'move'; sel: Selection; start: Pt; moved: boolean }>(null);
+  const drag = useRef<null | { kind: 'pan'; sx: number; sy: number; vx: number; vy: number; moved: boolean; pick: boolean } | { kind: 'move'; sel: Selection; start: Pt; moved: boolean; applied: number }>(null);
+  const [readout, setReadout] = useState<string | null>(null);
+  const [panning, setPanning] = useState(false);
+  const spaceDown = useRef(false);
 
   useEffect(() => {
     const el = ref.current;
@@ -94,12 +99,41 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
     return { x: vs.x + (e.clientX - r.left) / vs.s, y: vs.y + (e.clientY - r.top) / vs.s };
   };
 
-  const onWheel = (e: React.WheelEvent) => {
-    const m = toModel(e);
-    const f = Math.exp(-e.deltaY * 0.0015);
-    const s = Math.min(60, Math.max(0.05, vs.s * f));
-    setVs({ s, x: m.x - (m.x - vs.x) * (vs.s / s), y: m.y - (m.y - vs.y) * (vs.s / s) });
+  // zoom about a screen point (defaults to the centre of the canvas)
+  const zoomBy = (f: number, at?: { clientX: number; clientY: number }) => {
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const sx = at ? at.clientX - r.left : r.width / 2,
+      sy = at ? at.clientY - r.top : r.height / 2;
+    setVs((v) => {
+      const s = Math.min(60, Math.max(0.05, v.s * f));
+      const mx = v.x + sx / v.s,
+        my = v.y + sy / v.s;
+      return { s, x: mx - sx / s, y: my - sy / s };
+    });
   };
+  const panBy = (dx: number, dy: number) => setVs((v) => ({ ...v, x: v.x + dx / v.s, y: v.y + dy / v.s }));
+
+  // Mouse wheel zooms toward the pointer. Trackpad: two-finger scroll pans, pinch zooms.
+  // Shift+wheel pans sideways, Ctrl+wheel always zooms.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const h = (e: WheelEvent) => {
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const dx = e.deltaX * unit,
+        dy = e.deltaY * unit;
+      const trackpad = e.deltaMode === 0 && (dx !== 0 || (Math.abs(dy) < 40 && !Number.isInteger(dy)));
+      if (e.ctrlKey || e.metaKey) zoomBy(Math.exp(-dy * 0.01), e);
+      else if (e.shiftKey) panBy(dy || dx, 0);
+      else if (trackpad) panBy(dx, dy);
+      else zoomBy(Math.exp(-dy * 0.0018), e);
+    };
+    el.addEventListener('wheel', h, { passive: false });
+    return () => el.removeEventListener('wheel', h);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const st = useStore.getState;
   const upd = (fn: (d: Drawing) => void, coalesce?: string) => st().updateDrawing(drawing.id, fn, coalesce ? { coalesce } : undefined);
@@ -208,12 +242,16 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
     st().toast('Dimension added — type its value in the inspector.', 'info');
   };
 
+  const startPan = (e: RPE, pick: boolean) => {
+    drag.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: vs.x, vy: vs.y, moved: false, pick };
+    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+  };
+  // a click on empty floor selects the room it is in; a drag pans
+  const roomAtPoint = (p: Pt) => pd?.rooms.find((r) => r.labelIds[0] && pointInPolygon(p, r.poly));
   const onBgDown = (e: RPE) => {
     const p = toModel(e);
-    if (e.button === 1 || e.button === 2 || (tool === 'select' && e.button === 0)) {
-      drag.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: vs.x, vy: vs.y };
-      (e.target as Element).setPointerCapture?.(e.pointerId);
-      if (tool === 'select' && e.button === 0) st().select(null);
+    if (e.button === 1 || e.button === 2 || spaceDown.current || (tool === 'select' && e.button === 0)) {
+      startPan(e, tool === 'select' && e.button === 0 && !spaceDown.current);
       return;
     }
     if (!pd) return;
@@ -253,12 +291,38 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
     const dg = drag.current;
     if (!dg) return;
     if (dg.kind === 'pan') {
+      if (!dg.moved && Math.hypot(e.clientX - dg.sx, e.clientY - dg.sy) < 4) return;
+      if (!dg.moved) setPanning(true);
+      dg.moved = true;
       setVs((v) => ({ ...v, x: dg.vx - (e.clientX - dg.sx) / v.s, y: dg.vy - (e.clientY - dg.sy) / v.s }));
       return;
     }
     if (dist(p, dg.start) * vs.s < 3 && !dg.moved) return;
     dg.moved = true;
     moveSelection(dg.sel, p, e.shiftKey);
+  };
+
+  // the latest solved plan and drawing, read fresh on every step so fast drags never double-apply
+  const live = () => {
+    const proj = useStore.getState().project;
+    const d = proj.drawings.find((x) => x.id === drawing.id);
+    return { d, pd: solvedFor(proj).plans.get(drawing.id) };
+  };
+  const snapLen = (v: number, fine: boolean) => (fine ? Math.round(v * 16) / 16 : Math.round(v));
+
+  /** Move a wall line by `delta` inches; returns an error (and changes nothing) if it is not possible. */
+  const nudgeWall = (id: string, delta: number, key: string): string | null => {
+    const { d, pd: cur } = live();
+    if (!d?.plan || !cur || !delta) return null;
+    const err = moveWallLine(structuredClone(d.plan), cur, id, delta);
+    if (err) return err;
+    upd((x) => void moveWallLine(x.plan!, cur, id, delta), key);
+    return null;
+  };
+  const placeOpening = (id: string, wallId: string, offset: number, key: string) => {
+    const { pd: cur } = live();
+    if (!cur) return;
+    upd((x) => moveOpening(x.plan!, cur, id, wallId, offset), key);
   };
 
   const moveSelection = (sel: Selection, p: Pt, free: boolean) => {
@@ -273,17 +337,33 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
             n.hy = h.y;
           }
         }, key);
-      else if (sel.kind === 'opening') {
-        const og = pd.openings.get(sel.id);
-        if (!og) return;
-        const t = Math.max(0.02, Math.min(0.98, projectT(p, og.wall.a, og.wall.b)));
-        upd((d) => {
-          const o = d.plan!.openings.find((x) => x.id === sel.id);
-          if (o) {
-            o.t = t;
-            o.offset = undefined;
-          }
-        }, key);
+      else if (sel.kind === 'wall') {
+        const dg = drag.current;
+        const { pd: cur } = live();
+        const wg = cur?.walls.get(sel.id);
+        if (!dg || dg.kind !== 'move' || !wg || !cur) return;
+        const axis = wallMoveAxis(drawing.plan!, sel.id);
+        const total = snapLen(axis === 'x' ? p.x - dg.start.x : axis === 'y' ? p.y - dg.start.y : dot(sub(p, dg.start), wg.normal), free);
+        const step = total - dg.applied;
+        if (step) {
+          const err = nudgeWall(sel.id, step, key);
+          if (!err) dg.applied = total;
+          setReadout(err ?? `Moved ${dg.applied < 0 ? '−' : dg.applied > 0 ? '+' : ''}${formatFtIn(Math.abs(dg.applied))}`);
+        }
+      } else if (sel.kind === 'opening') {
+        const { pd: cur } = live();
+        const og = cur?.openings.get(sel.id);
+        if (!og || !cur) return;
+        // drop onto another wall when the pointer is over one long enough
+        let wg = og.wall;
+        const over = wallAt(p);
+        const ow = over ? cur.walls.get(over) : undefined;
+        if (ow && ow.id !== wg.id && ow.length > og.op.width + 8) wg = ow;
+        const half = og.op.width / 2 + 2;
+        const off = Math.max(half, Math.min(wg.length - half, snapLen(projectT(p, wg.a, wg.b) * wg.length, free)));
+        if (wg.id !== og.wall.id || Math.abs(off - og.offset) > 1e-6) placeOpening(sel.id, wg.id, off, key);
+        const now = live().pd?.openings.get(sel.id) ?? og; // where the solver actually put it (kept clear of corners)
+        setReadout(`Centre ${formatFtIn(now.offset)} from wall end · ${formatFtIn(Math.max(0, now.offset - now.op.width / 2))} to opening edge`);
       } else if (sel.kind === 'fixture' || sel.kind === 'room' || sel.kind === 'note')
         upd((d) => {
           const arr = sel.kind === 'fixture' ? d.plan!.fixtures : sel.kind === 'room' ? d.plan!.rooms : d.plan!.notes;
@@ -318,19 +398,89 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
     void free;
   };
 
-  const onUp = () => {
+  const onUp = (e: RPE) => {
+    const dg = drag.current;
     drag.current = null;
+    setPanning(false);
+    setReadout(null);
+    if (dg?.kind === 'pan' && dg.pick && !dg.moved) {
+      const r = roomAtPoint(toModel(e));
+      st().select(r ? { kind: 'room', id: r.labelIds[0] } : null);
+    }
   };
 
   const startMove = (sel: Selection) => (e: RPE) => {
     if (tool !== 'select' || e.button !== 0) return;
     e.stopPropagation();
+    if (spaceDown.current) return; // let the background pan
     st().select(sel);
-    drag.current = { kind: 'move', sel, start: toModel(e), moved: false };
+    drag.current = { kind: 'move', sel, start: toModel(e), moved: false, applied: 0 };
     (e.target as Element).setPointerCapture?.(e.pointerId);
   };
 
-  // keyboard: escape cancels tools
+  // keyboard: Esc cancels tools; Space+drag pans; + / − zoom; arrows nudge the selected wall or opening, or pan
+  const keyRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyRef.current = (e: KeyboardEvent) => {
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || useStore.getState().dialog) return;
+    if (e.key === '+' || e.key === '=') return void (e.preventDefault(), zoomBy(1.25));
+    if (e.key === '-' || e.key === '_') return void (e.preventDefault(), zoomBy(0.8));
+    const dirs: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const dv = dirs[e.key];
+    if (!dv) return;
+    e.preventDefault();
+    const sel = useStore.getState().selection;
+    const stepIn = e.shiftKey ? 12 : 1;
+    const { pd: cur } = live();
+    if (sel?.kind === 'wall' && cur) {
+      const axis = wallMoveAxis(drawing.plan!, sel.id);
+      const wg = cur.walls.get(sel.id);
+      if (!wg) return;
+      const amt = axis === 'x' ? dv[0] : axis === 'y' ? dv[1] : dv[0] * wg.normal.x + dv[1] * wg.normal.y;
+      if (!amt) return;
+      const err = nudgeWall(sel.id, Math.sign(amt) * stepIn, `nudge:${sel.id}`);
+      if (err) st().toast(err, 'error');
+      return;
+    }
+    if (sel?.kind === 'opening' && cur) {
+      const og = cur.openings.get(sel.id);
+      if (!og) return;
+      const along = dv[0] * og.wall.dir.x + dv[1] * og.wall.dir.y;
+      if (Math.abs(along) < 0.3) return;
+      const half = og.op.width / 2 + 2;
+      const off = Math.max(half, Math.min(og.wall.length - half, og.offset + Math.sign(along) * stepIn));
+      placeOpening(sel.id, og.wall.id, off, `nudge:${sel.id}`);
+      return;
+    }
+    panBy(dv[0] * (e.shiftKey ? 240 : 60), dv[1] * (e.shiftKey ? 240 : 60));
+  };
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      const inField = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+      if (e.code === 'Space' && !inField) {
+        e.preventDefault();
+        if (!spaceDown.current) setPanning(true);
+        spaceDown.current = true;
+        return;
+      }
+      if (useStore.getState().view === 'review') keyRef.current(e);
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spaceDown.current = false;
+        if (!drag.current) setPanning(false);
+      }
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  }, []);
+
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -353,7 +503,7 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
   const flags = pd?.flags ?? dd?.flags ?? [];
 
   return (
-    <div ref={ref} className={`canvas tool-${tool}`} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()}>
+    <div ref={ref} className={`canvas tool-${tool}${panning ? ' panning' : ''}`} onContextMenu={(e) => e.preventDefault()}>
       <svg width={size.w} height={size.h} onPointerDown={onBgDown} onPointerMove={onMove} onPointerUp={onUp} onPointerLeave={() => setCursor(null)}>
         <rect x={0} y={0} width={size.w} height={size.h} fill="#fbfbf9" />
         <g transform={`scale(${vs.s}) translate(${-vs.x} ${-vs.y})`}>
@@ -383,7 +533,15 @@ export function PlanCanvas({ drawing }: { drawing: Drawing }) {
         {tool === 'window' && <span>Click on a wall to add a window.</span>}
         {tool === 'dim' && <span>{dimFirst ? 'Now click the second wall.' : 'Click the first of two parallel walls.'}</span>}
         {(tool === 'room' || tool === 'note') && <span>Click where the {tool} label goes.</span>}
-        {cursor && <span className="coords">{Math.round(vs.s * 100) / 100} px/in</span>}
+        {readout && <span className="readout">{readout}</span>}
+        {tool === 'select' && !readout && selection?.kind === 'wall' && <span>Drag the wall, or use the arrow keys (Shift = 1 ft), to move it. Its dimensions update to match.</span>}
+        {tool === 'select' && !readout && selection?.kind === 'opening' && <span>Drag along the wall, or onto another wall. Arrow keys nudge 1" (Shift = 1 ft).</span>}
+        {tool === 'select' && !readout && !selection && <span className="muted-hud">Drag to pan · wheel to zoom · click a room to size it</span>}
+      </div>
+      <div className="zoom-ctl" onPointerDown={(e) => e.stopPropagation()}>
+        <button onClick={() => zoomBy(1 / 1.4)} title="Zoom out (−)">−</button>
+        <button onClick={() => zoomBy(1.4)} title="Zoom in (+)">+</button>
+        <button onClick={() => st().set({ zoomFitTick: st().zoomFitTick + 1 })} title="Fit the drawing (F)">Fit</button>
       </div>
     </div>
   );
@@ -397,6 +555,8 @@ function PlanHits(props: { pd: PlanDerived; plan: Plan; sel: Selection | null; s
   const blue = '#1857b8';
   const items: ReactNode[] = [];
   const passive = tool !== 'select';
+  const selRoom = sel?.kind === 'room' ? pd.rooms.find((r) => r.labelIds.includes(sel.id)) : undefined;
+  if (selRoom) items.push(<polygon key="selroom" points={selRoom.clear.map((p) => `${p.x},${p.y}`).join(' ')} fill="rgba(24,87,184,.07)" stroke={blue} strokeWidth={sw(1.5)} strokeDasharray={`${sw(6)} ${sw(4)}`} style={{ pointerEvents: 'none' }} />);
   for (const r of pd.rooms) {
     if (!r.labelIds[0]) continue;
     const s = { kind: 'room' as const, id: r.labelIds[0] };
@@ -416,7 +576,7 @@ function PlanHits(props: { pd: PlanDerived; plan: Plan; sel: Selection | null; s
     const s = isSel('wall', wg.id) || dimFirst === wg.id;
     const est = pd.estimatedWalls.has(wg.id);
     items.push(
-      <line key={`w${wg.id}`} x1={wg.a.x} y1={wg.a.y} x2={wg.b.x} y2={wg.b.y} stroke={s ? blue : est ? 'rgba(224,138,0,.0)' : 'transparent'} strokeOpacity={s ? 0.6 : 1} strokeWidth={Math.max(wg.thickness, sw(10))} onPointerDown={(e) => { if (tool === 'select') { e.stopPropagation(); props.onPick({ kind: 'wall', id: wg.id }); } }} style={{ pointerEvents: tool === 'select' ? 'stroke' : 'none', cursor: 'pointer' }} />
+      <line key={`w${wg.id}`} x1={wg.a.x} y1={wg.a.y} x2={wg.b.x} y2={wg.b.y} stroke={s ? blue : est ? 'rgba(224,138,0,.0)' : 'transparent'} strokeOpacity={s ? 0.6 : 1} strokeWidth={Math.max(wg.thickness, sw(10))} onPointerDown={startMove({ kind: 'wall', id: wg.id })} style={{ pointerEvents: tool === 'select' ? 'stroke' : 'none', cursor: wg.orient === 'v' ? 'ew-resize' : wg.orient === 'h' ? 'ns-resize' : 'move' }} />
     );
   }
   for (const og of pd.openings.values()) {
@@ -428,7 +588,7 @@ function PlanHits(props: { pd: PlanDerived; plan: Plan; sel: Selection | null; s
       { x: og.p2.x - n.x * t, y: og.p2.y - n.y * t },
       { x: og.p1.x - n.x * t, y: og.p1.y - n.y * t },
     ];
-    items.push(<polygon key={`o${og.id}`} points={pts.map((p) => `${p.x},${p.y}`).join(' ')} fill={isSel('opening', og.id) ? 'rgba(24,87,184,.3)' : 'transparent'} stroke={isSel('opening', og.id) ? blue : 'none'} strokeWidth={sw(1.5)} onPointerDown={startMove({ kind: 'opening', id: og.id })} style={{ pointerEvents: passive ? 'none' : 'all', cursor: 'ew-resize' }} />);
+    items.push(<polygon key={`o${og.id}`} points={pts.map((p) => `${p.x},${p.y}`).join(' ')} fill={isSel('opening', og.id) ? 'rgba(24,87,184,.3)' : 'transparent'} stroke={isSel('opening', og.id) ? blue : 'none'} strokeWidth={sw(1.5)} onPointerDown={startMove({ kind: 'opening', id: og.id })} style={{ pointerEvents: passive ? 'none' : 'all', cursor: 'grab' }} />);
   }
   for (const dg of pd.dims.values()) {
     if (!isFinite(dg.measured) || dg.status === 'unattached') continue;

@@ -994,3 +994,48 @@ table.rev input {
 .modal.alert {
   width: 520px;
 }
+.canvas.panning,
+.canvas.panning * {
+  cursor: grabbing !important;
+}
+.canvas-hud .readout {
+  background: #1857b8;
+  color: #fff;
+  border-color: #1857b8;
+  font-variant-numeric: tabular-nums;
+}
+.canvas-hud .muted-hud {
+  color: var(--muted);
+}
+.zoom-ctl {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zoom-ctl button {
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  font-size: 16px;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.zoom-ctl button:last-child {
+  font-size: 11px;
+}
+.move-wall {
+  display: flex;
+  gap: 4px;
+}
+.move-wall input {
+  flex: 1;
+  min-width: 0;
+}
+.room-size {
+  margin: 4px 0 8px;
+}
