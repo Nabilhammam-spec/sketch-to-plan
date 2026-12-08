@@ -35,6 +35,21 @@ process.on('unhandledRejection', (e) => log('error', `unhandled rejection: ${err
 
 // ------------------------------------------------------------------ api key (Windows DPAPI via safeStorage)
 
+// Load ANTHROPIC_API_KEY=... from a .env file, first match wins (loadEnvFile never overwrites a set variable):
+//   1. <userData>/.env  — lets the installed app's key be changed without rebuilding
+//   2. the .env bundled into the installer (resources/.env, copied from the project root at build time)
+//   3. in development, the git-ignored .env in the project root
+// A key saved in Settings still takes precedence over all of these.
+const envFiles = app.isPackaged ? [userFile('.env'), join(process.resourcesPath, '.env')] : [join(app.getAppPath(), '.env')];
+for (const envFile of envFiles) {
+  if (!existsSync(envFile)) continue;
+  try {
+    process.loadEnvFile(envFile);
+  } catch (e) {
+    log('warn', `Could not read ${envFile}: ${errText(e)}`);
+  }
+}
+
 async function readKey(): Promise<string | null> {
   try {
     const buf = await fs.readFile(userFile('api-key.bin'));
